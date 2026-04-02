@@ -10,34 +10,109 @@ import { AnthropicResponseTransformer } from './transformers/response-anthropic.
 import { OpenAIResponseTransformer } from './transformers/response-openai.js';
 import { GoogleResponseTransformer } from './transformers/response-google.js';
 import { getApiKey, markCurrentBlocked } from './auth.js';
-import { getNextProxyAgent } from './proxy-manager.js';
+import { getActiveProxyCount, getNextProxyAgent } from './proxy-manager.js';
 
 const router = express.Router();
+const RETRYABLE_NETWORK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT'
+]);
+
+function isRetryableNetworkError(error) {
+  if (!error) {
+    return false;
+  }
+
+  if (RETRYABLE_NETWORK_ERROR_CODES.has(error.code)) {
+    return true;
+  }
+
+  const message = String(error.message || '').toLowerCase();
+  return [
+    'proxy connection ended before receiving connect response',
+    'socket hang up',
+    'network timeout',
+    'request timeout',
+    'tunneling socket could not be established'
+  ].some(fragment => message.includes(fragment));
+}
+
+function buildFetchOptions(targetUrl, headers, body, useDirect = false) {
+  const options = {
+    method: 'POST',
+    headers,
+    body
+  };
+
+  if (!useDirect) {
+    const proxyAgentInfo = getNextProxyAgent(targetUrl);
+    if (proxyAgentInfo?.agent) {
+      options.agent = proxyAgentInfo.agent;
+    }
+  }
+
+  return options;
+}
 
 // Fetch with auto-retry on 402/403: rotate token, wait up to ~6min total
-async function fetchWithRetry(url, options, maxRetries = 10) {
+async function fetchWithRetry(url, optionsFactory, maxRetries = 10) {
+  const proxyCount = getActiveProxyCount();
+  let proxyFailures = 0;
+  let lastError = null;
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const response = await fetch(url, options);
-    if ((response.status === 403 || response.status === 402) && attempt < maxRetries) {
-      await response.text();
-      markCurrentBlocked();
-      try {
-        const newAuth = await getApiKey();
-        options.headers['authorization'] = newAuth;
-      } catch (e) {
-        // All blocked, will wait and retry
+    const useDirect = proxyCount > 0 && proxyFailures >= proxyCount;
+    const options = optionsFactory({ attempt, useDirect, proxyFailures });
+
+    try {
+      const response = await fetch(url, options);
+      if ((response.status === 403 || response.status === 402) && attempt < maxRetries) {
+        await response.text();
+        markCurrentBlocked();
+        try {
+          const newAuth = await getApiKey();
+          options.headers.authorization = newAuth;
+        } catch (e) {
+          // All blocked, will wait and retry
+        }
+        // 10s x3 (rotate fast), then 30s x3, then 60s x4 = ~6min total
+        let delay;
+        if (attempt < 3) delay = 10000;
+        else if (attempt < 6) delay = 30000;
+        else delay = 60000;
+        logInfo(`Got ${response.status}, retrying in ${delay / 1000}s (attempt ${attempt + 1}/${maxRetries})...`);
+        await new Promise(r => setTimeout(r, delay));
+        continue;
       }
-      // 10s x3 (rotate fast), then 30s x3, then 60s x4 = ~6min total
-      let delay;
-      if (attempt < 3) delay = 10000;
-      else if (attempt < 6) delay = 30000;
-      else delay = 60000;
-      logInfo(`Got ${response.status}, retrying in ${delay / 1000}s (attempt ${attempt + 1}/${maxRetries})...`);
-      await new Promise(r => setTimeout(r, delay));
-      continue;
+
+      return response;
+    } catch (error) {
+      if (isRetryableNetworkError(error) && attempt < maxRetries) {
+        lastError = error;
+        if (!useDirect) {
+          proxyFailures += 1;
+          logError(`Upstream request failed via proxy, rotating (${proxyFailures}/${proxyCount})`, error);
+          if (proxyFailures >= proxyCount) {
+            logInfo('All configured proxies failed for this request, next retry will use direct connection');
+          }
+          await new Promise(r => setTimeout(r, 250));
+        } else {
+          logError('Upstream request failed via direct connection, retrying', error);
+          await new Promise(r => setTimeout(r, 1000));
+        }
+        continue;
+      }
+
+      throw error;
     }
-    return response;
   }
+
+  throw lastError || new Error(`Upstream request failed after ${maxRetries + 1} attempts`);
 }
 
 /**
@@ -222,18 +297,11 @@ async function handleChatCompletions(req, res) {
 
     logRequest('POST', endpoint.base_url, headers, transformedRequest);
 
-    const proxyAgentInfo = getNextProxyAgent(endpoint.base_url);
-    const fetchOptions = {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(transformedRequest)
-    };
-
-    if (proxyAgentInfo?.agent) {
-      fetchOptions.agent = proxyAgentInfo.agent;
-    }
-
-    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
+    const requestBody = JSON.stringify(transformedRequest);
+    const response = await fetchWithRetry(
+      endpoint.base_url,
+      ({ useDirect }) => buildFetchOptions(endpoint.base_url, headers, requestBody, useDirect)
+    );
 
     logInfo(`Response status: ${response.status}`);
 
@@ -409,18 +477,11 @@ async function handleDirectResponses(req, res) {
     logRequest('POST', endpoint.base_url, headers, modifiedRequest);
 
     // 转发修改后的请求
-    const proxyAgentInfo = getNextProxyAgent(endpoint.base_url);
-    const fetchOptions = {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(modifiedRequest)
-    };
-
-    if (proxyAgentInfo?.agent) {
-      fetchOptions.agent = proxyAgentInfo.agent;
-    }
-
-    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
+    const requestBody = JSON.stringify(modifiedRequest);
+    const response = await fetchWithRetry(
+      endpoint.base_url,
+      ({ useDirect }) => buildFetchOptions(endpoint.base_url, headers, requestBody, useDirect)
+    );
 
     logInfo(`Response status: ${response.status}`);
 
@@ -567,18 +628,11 @@ async function handleDirectMessages(req, res) {
     logRequest('POST', endpoint.base_url, headers, modifiedRequest);
 
     // 转发修改后的请求
-    const proxyAgentInfo = getNextProxyAgent(endpoint.base_url);
-    const fetchOptions = {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(modifiedRequest)
-    };
-
-    if (proxyAgentInfo?.agent) {
-      fetchOptions.agent = proxyAgentInfo.agent;
-    }
-
-    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
+    const requestBody = JSON.stringify(modifiedRequest);
+    const response = await fetchWithRetry(
+      endpoint.base_url,
+      ({ useDirect }) => buildFetchOptions(endpoint.base_url, headers, requestBody, useDirect)
+    );
 
     logInfo(`Response status: ${response.status}`);
 
@@ -685,18 +739,11 @@ async function handleCountTokens(req, res) {
     logInfo(`Forwarding to count_tokens endpoint: ${countTokensUrl}`);
     logRequest('POST', countTokensUrl, headers, modifiedRequest);
 
-    const proxyAgentInfo = getNextProxyAgent(countTokensUrl);
-    const fetchOptions = {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(modifiedRequest)
-    };
-
-    if (proxyAgentInfo?.agent) {
-      fetchOptions.agent = proxyAgentInfo.agent;
-    }
-
-    const response = await fetchWithRetry(countTokensUrl, fetchOptions);
+    const requestBody = JSON.stringify(modifiedRequest);
+    const response = await fetchWithRetry(
+      countTokensUrl,
+      ({ useDirect }) => buildFetchOptions(countTokensUrl, headers, requestBody, useDirect)
+    );
 
     logInfo(`Response status: ${response.status}`);
 
@@ -814,18 +861,11 @@ async function handleDirectGenerate(req, res) {
 
     logRequest('POST', endpoint.base_url, headers, modifiedRequest);
 
-    const proxyAgentInfo = getNextProxyAgent(endpoint.base_url);
-    const fetchOptions = {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(modifiedRequest)
-    };
-
-    if (proxyAgentInfo?.agent) {
-      fetchOptions.agent = proxyAgentInfo.agent;
-    }
-
-    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
+    const requestBody = JSON.stringify(modifiedRequest);
+    const response = await fetchWithRetry(
+      endpoint.base_url,
+      ({ useDirect }) => buildFetchOptions(endpoint.base_url, headers, requestBody, useDirect)
+    );
 
     logInfo(`Response status: ${response.status}`);
 

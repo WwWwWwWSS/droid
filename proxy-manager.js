@@ -9,6 +9,19 @@ let dynamicProxies = [];
 let lastRefreshAt = 0;
 let refreshTimer = null;
 let refreshPromise = null;
+const DEFAULT_PROXY_VALIDATION_URLS = [
+  'https://api.factory.ai/',
+  'https://api.workos.com/'
+];
+
+function getProxyAddress(urlValue) {
+  try {
+    const parsed = new URL(urlValue);
+    return parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  } catch (_error) {
+    return String(urlValue || '');
+  }
+}
 
 function snapshotConfigs(configs) {
   try {
@@ -40,7 +53,8 @@ function normalizeProxyEntry(entry, index, sourceName) {
     }
     return {
       name: `${sourceName}-${index + 1}`,
-      url
+      url,
+      address: getProxyAddress(url)
     };
   }
 
@@ -56,7 +70,8 @@ function normalizeProxyEntry(entry, index, sourceName) {
   return {
     ...entry,
     name: entry.name || `${sourceName}-${index + 1}`,
-    url
+    url,
+    address: entry.address || getProxyAddress(url)
   };
 }
 
@@ -99,6 +114,94 @@ function getActiveProxies() {
   const sourceProxies = Array.isArray(dynamicProxies) ? dynamicProxies : [];
   const staticProxies = getProxyConfigs();
   return [...sourceProxies, ...staticProxies];
+}
+
+export function getActiveProxyCount() {
+  return getActiveProxies().length;
+}
+
+function getValidationUrls(source) {
+  if (Array.isArray(source?.validation_urls) && source.validation_urls.length > 0) {
+    return source.validation_urls
+      .map(url => String(url || '').trim())
+      .filter(Boolean);
+  }
+
+  return DEFAULT_PROXY_VALIDATION_URLS;
+}
+
+function getValidationTimeoutMs(source) {
+  const timeoutMs = Number(source?.validation_timeout_ms);
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return timeoutMs;
+  }
+
+  return 8000;
+}
+
+function shouldValidateProxySource(source) {
+  return source?.validate_before_use !== false;
+}
+
+async function validateProxy(proxy, sourceName, validationUrls, timeoutMs) {
+  let agent;
+
+  try {
+    agent = new HttpsProxyAgent(proxy.url);
+  } catch (error) {
+    logError(`Failed to create proxy agent for validation ${proxy.url}`, error);
+    return false;
+  }
+
+  for (const validationUrl of validationUrls) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetch(validationUrl, {
+        method: 'GET',
+        agent,
+        signal: controller.signal
+      });
+
+      await response.text();
+      logInfo(`Validated proxy ${proxy.address} via ${validationUrl} (${response.status})`);
+    } catch (error) {
+      logError(`Proxy ${proxy.address} failed validation against ${validationUrl}`, error);
+      return false;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  logInfo(`Proxy ${proxy.address} accepted into ${sourceName}`);
+  return true;
+}
+
+async function filterValidProxies(proxies, source) {
+  if (!Array.isArray(proxies) || proxies.length === 0) {
+    return [];
+  }
+
+  if (!shouldValidateProxySource(source)) {
+    return proxies;
+  }
+
+  const sourceName = source?.name || 'proxy-source';
+  const validationUrls = getValidationUrls(source);
+  const timeoutMs = getValidationTimeoutMs(source);
+
+  logInfo(`Validating ${proxies.length} proxies from ${sourceName} before use`);
+  const results = await Promise.all(
+    proxies.map(async proxy => ({
+      proxy,
+      ok: await validateProxy(proxy, sourceName, validationUrls, timeoutMs)
+    }))
+  );
+
+  const validProxies = results.filter(result => result.ok).map(result => result.proxy);
+  logInfo(`Validated ${validProxies.length}/${proxies.length} proxies from ${sourceName}`);
+  return validProxies;
 }
 
 function getRefreshIntervalMs(source) {
@@ -157,14 +260,15 @@ export async function refreshProxySource(force = false) {
 
       const body = await response.text();
       const proxies = parseProxySourceResponse(body, sourceName);
+      const validProxies = await filterValidProxies(proxies, source);
 
-      if (proxies.length === 0) {
+      if (validProxies.length === 0) {
         throw new Error('Proxy source returned no valid proxies');
       }
 
-      dynamicProxies = proxies;
+      dynamicProxies = validProxies;
       lastRefreshAt = Date.now();
-      logInfo(`Loaded ${proxies.length} proxies from ${sourceName}`);
+      logInfo(`Loaded ${validProxies.length} validated proxies from ${sourceName}`);
       return dynamicProxies;
     } catch (error) {
       logError(`Failed to refresh proxy source ${sourceName}`, error);
@@ -237,7 +341,7 @@ export function getNextProxyAgent(targetUrl) {
       proxyIndex = (index + 1) % proxies.length;
 
       const label = proxy.name || proxy.url;
-      logInfo(`Using proxy ${label} for request to ${targetUrl}`);
+      logInfo(`Using proxy ${label} [${proxy.address}] for request to ${targetUrl}`);
 
       return { agent, proxy };
     } catch (error) {
