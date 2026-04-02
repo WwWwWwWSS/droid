@@ -86,6 +86,14 @@ export function getProxyConfigs() {
   return cfg.proxies.filter(proxy => proxy && typeof proxy === 'object');
 }
 
+export function getProxySourceConfig() {
+  const cfg = getConfig();
+  if (!cfg.proxy_source || typeof cfg.proxy_source !== 'object') {
+    return null;
+  }
+  return cfg.proxy_source;
+}
+
 export function getRedirectedModelId(modelId) {
   const cfg = getConfig();
   if (cfg.model_redirects && cfg.model_redirects[modelId]) {

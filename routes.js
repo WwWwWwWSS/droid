@@ -40,12 +40,6 @@ async function fetchWithRetry(url, options, maxRetries = 10) {
   }
 }
 
-// Queueing is intentionally disabled while validating whether IP reputation
-// is the primary cause of 402/403 responses.
-async function withQueue(req, res, handler) {
-  await handler(req, res);
-}
-
 /**
  * Convert a /v1/responses API result to a /v1/chat/completions-compatible format.
  * Works for non-streaming responses.
@@ -876,11 +870,11 @@ async function handleDirectGenerate(req, res) {
   }
 }
 
-// 注册路由 (all requests queued to avoid Factory concurrent 403)
-router.post('/v1/chat/completions', (req, res) => withQueue(req, res, handleChatCompletions));
-router.post('/v1/responses', (req, res) => withQueue(req, res, handleDirectResponses));
-router.post('/v1/messages', (req, res) => withQueue(req, res, handleDirectMessages));
-router.post('/v1/messages/count_tokens', (req, res) => withQueue(req, res, handleCountTokens));
-router.post('/v1/generate', (req, res) => withQueue(req, res, handleDirectGenerate));
+// 注册路由
+router.post('/v1/chat/completions', handleChatCompletions);
+router.post('/v1/responses', handleDirectResponses);
+router.post('/v1/messages', handleDirectMessages);
+router.post('/v1/messages/count_tokens', handleCountTokens);
+router.post('/v1/generate', handleDirectGenerate);
 
 export default router;

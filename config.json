@@ -23,6 +23,13 @@
     }
   ],
   "proxies": [],
+  "proxy_source": {
+    "enabled": true,
+    "name": "1024-white",
+    "url": "https://white.1024proxy.com/white/api?region=Rand&num=5&time=10&format=1&type=txt",
+    "refresh_interval_ms": 240000,
+    "timeout_ms": 10000
+  },
   "models": [
     {
       "name": "Opus 4.5",

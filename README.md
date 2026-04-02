@@ -1,5 +1,27 @@
 # droid2api
 
+## 自动代理源
+
+如果代理服务提供一个可直接返回 `host:port` 列表的 HTTP 接口，可以通过 `proxy_source` 自动拉取代理池，无需手工把 IP 写进 `proxies`。
+
+```json
+{
+  "proxy_source": {
+    "enabled": true,
+    "name": "1024-white",
+    "url": "https://white.1024proxy.com/white/api?region=Rand&num=5&time=10&format=1&type=txt",
+    "refresh_interval_ms": 240000,
+    "timeout_ms": 10000
+  }
+}
+```
+
+- `url` 返回纯文本时，支持每行一条 `host:port`，系统会自动转成 `http://host:port`
+- `refresh_interval_ms` 控制后台刷新频率；默认 4 分钟
+- `timeout_ms` 控制拉取超时；默认 10 秒
+- 自动代理源拉取到的代理会优先于静态 `proxies` 使用
+- 若自动拉取失败，系统会继续使用上一次成功缓存的代理；若缓存为空，则回退到静态 `proxies`
+
 OpenAI 兼容的 API 代理服务器，统一访问不同的 LLM 模型。
 
 > 新建了个讨论群:[824743643]( https://qm.qq.com/q/cm0CWAEFGM) ，有使用上的问题或者建议，或者单纯交流可以进来玩玩。

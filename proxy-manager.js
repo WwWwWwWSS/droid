@@ -1,9 +1,14 @@
+import fetch from 'node-fetch';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import { getProxyConfigs } from './config.js';
+import { getProxyConfigs, getProxySourceConfig } from './config.js';
 import { logInfo, logError, logDebug } from './logger.js';
 
 let proxyIndex = 0;
 let lastSnapshot = '';
+let dynamicProxies = [];
+let lastRefreshAt = 0;
+let refreshTimer = null;
+let refreshPromise = null;
 
 function snapshotConfigs(configs) {
   try {
@@ -14,8 +19,198 @@ function snapshotConfigs(configs) {
   }
 }
 
+function normalizeProxyUrl(rawValue) {
+  const value = String(rawValue || '').trim();
+  if (!value) {
+    return null;
+  }
+
+  if (value.includes('://')) {
+    return value;
+  }
+
+  return `http://${value}`;
+}
+
+function normalizeProxyEntry(entry, index, sourceName) {
+  if (typeof entry === 'string') {
+    const url = normalizeProxyUrl(entry);
+    if (!url) {
+      return null;
+    }
+    return {
+      name: `${sourceName}-${index + 1}`,
+      url
+    };
+  }
+
+  if (!entry || typeof entry !== 'object') {
+    return null;
+  }
+
+  const url = normalizeProxyUrl(entry.url || entry.proxy || entry.address);
+  if (!url) {
+    return null;
+  }
+
+  return {
+    ...entry,
+    name: entry.name || `${sourceName}-${index + 1}`,
+    url
+  };
+}
+
+function parseProxySourceResponse(body, sourceName) {
+  const text = String(body || '').trim();
+  if (!text) {
+    return [];
+  }
+
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      const entries = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+          ? parsed.data
+          : Array.isArray(parsed?.proxies)
+            ? parsed.proxies
+            : [];
+
+      return entries
+        .map((entry, index) => normalizeProxyEntry(entry, index, sourceName))
+        .filter(Boolean);
+    } catch (error) {
+      logDebug('Failed to parse proxy source JSON response', { error: error.message });
+    }
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  return lines
+    .map((line, index) => normalizeProxyEntry(line, index, sourceName))
+    .filter(Boolean);
+}
+
+function getActiveProxies() {
+  const sourceProxies = Array.isArray(dynamicProxies) ? dynamicProxies : [];
+  const staticProxies = getProxyConfigs();
+  return [...sourceProxies, ...staticProxies];
+}
+
+function getRefreshIntervalMs(source) {
+  const refreshMs = Number(source?.refresh_interval_ms);
+  if (Number.isFinite(refreshMs) && refreshMs > 0) {
+    return refreshMs;
+  }
+  return 4 * 60 * 1000;
+}
+
+function shouldRefresh(source) {
+  if (!source?.enabled || !source?.url) {
+    return false;
+  }
+
+  if (dynamicProxies.length === 0) {
+    return true;
+  }
+
+  return Date.now() - lastRefreshAt >= getRefreshIntervalMs(source);
+}
+
+export async function refreshProxySource(force = false) {
+  const source = getProxySourceConfig();
+  if (!source?.enabled || !source?.url) {
+    dynamicProxies = [];
+    lastRefreshAt = 0;
+    return [];
+  }
+
+  if (!force && !shouldRefresh(source)) {
+    return dynamicProxies;
+  }
+
+  if (refreshPromise) {
+    return refreshPromise;
+  }
+
+  refreshPromise = (async () => {
+    const timeoutMs = Number(source.timeout_ms) > 0 ? Number(source.timeout_ms) : 10000;
+    const sourceName = source.name || 'proxy-source';
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      logInfo(`Refreshing proxy source ${sourceName}`);
+      const response = await fetch(source.url, {
+        method: 'GET',
+        headers: source.headers && typeof source.headers === 'object' ? source.headers : {},
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        throw new Error(`Proxy source responded with ${response.status}`);
+      }
+
+      const body = await response.text();
+      const proxies = parseProxySourceResponse(body, sourceName);
+
+      if (proxies.length === 0) {
+        throw new Error('Proxy source returned no valid proxies');
+      }
+
+      dynamicProxies = proxies;
+      lastRefreshAt = Date.now();
+      logInfo(`Loaded ${proxies.length} proxies from ${sourceName}`);
+      return dynamicProxies;
+    } catch (error) {
+      logError(`Failed to refresh proxy source ${sourceName}`, error);
+      return dynamicProxies;
+    } finally {
+      clearTimeout(timeoutId);
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+export async function initializeProxySource() {
+  const source = getProxySourceConfig();
+  if (!source?.enabled || !source?.url) {
+    return;
+  }
+
+  await refreshProxySource(true);
+
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+  }
+
+  const refreshIntervalMs = getRefreshIntervalMs(source);
+  refreshTimer = setInterval(() => {
+    refreshProxySource().catch(error => {
+      logError('Scheduled proxy refresh failed', error);
+    });
+  }, refreshIntervalMs);
+
+  if (typeof refreshTimer.unref === 'function') {
+    refreshTimer.unref();
+  }
+}
+
 export function getNextProxyAgent(targetUrl) {
-  const proxies = getProxyConfigs();
+  const source = getProxySourceConfig();
+  if (shouldRefresh(source)) {
+    refreshProxySource().catch(error => {
+      logError('Background proxy refresh failed', error);
+    });
+  }
+
+  const proxies = getActiveProxies();
 
   if (!Array.isArray(proxies) || proxies.length === 0) {
     return null;
