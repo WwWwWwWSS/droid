@@ -31,17 +31,15 @@ export function transformToAnthropic(openaiRequest) {
       // Handle system messages separately
       if (msg.role === 'system') {
         if (typeof msg.content === 'string') {
-          systemContent.push({
-            type: 'text',
-            text: msg.content
-          });
+          const block = { type: 'text', text: msg.content };
+          if (msg.cache_control) block.cache_control = msg.cache_control;
+          systemContent.push(block);
         } else if (Array.isArray(msg.content)) {
           for (const part of msg.content) {
             if (part.type === 'text') {
-              systemContent.push({
-                type: 'text',
-                text: part.text
-              });
+              const block = { type: 'text', text: part.text };
+              if (part.cache_control) block.cache_control = part.cache_control;
+              systemContent.push(block);
             } else {
               systemContent.push(part);
             }
@@ -56,17 +54,15 @@ export function transformToAnthropic(openaiRequest) {
       };
 
       if (typeof msg.content === 'string') {
-        anthropicMsg.content.push({
-          type: 'text',
-          text: msg.content
-        });
+        const block = { type: 'text', text: msg.content };
+        if (msg.cache_control) block.cache_control = msg.cache_control;
+        anthropicMsg.content.push(block);
       } else if (Array.isArray(msg.content)) {
         for (const part of msg.content) {
           if (part.type === 'text') {
-            anthropicMsg.content.push({
-              type: 'text',
-              text: part.text
-            });
+            const block = { type: 'text', text: part.text };
+            if (part.cache_control) block.cache_control = part.cache_control;
+            anthropicMsg.content.push(block);
           } else if (part.type === 'image_url') {
             anthropicMsg.content.push({
               type: 'image',

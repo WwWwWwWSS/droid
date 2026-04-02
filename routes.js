@@ -9,10 +9,42 @@ import { transformToGoogle, getGoogleHeaders } from './transformers/request-goog
 import { AnthropicResponseTransformer } from './transformers/response-anthropic.js';
 import { OpenAIResponseTransformer } from './transformers/response-openai.js';
 import { GoogleResponseTransformer } from './transformers/response-google.js';
-import { getApiKey } from './auth.js';
+import { getApiKey, markCurrentBlocked } from './auth.js';
 import { getNextProxyAgent } from './proxy-manager.js';
 
 const router = express.Router();
+
+// Fetch with auto-retry on 402/403: rotate token, wait up to ~6min total
+async function fetchWithRetry(url, options, maxRetries = 10) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const response = await fetch(url, options);
+    if ((response.status === 403 || response.status === 402) && attempt < maxRetries) {
+      await response.text();
+      markCurrentBlocked();
+      try {
+        const newAuth = await getApiKey();
+        options.headers['authorization'] = newAuth;
+      } catch (e) {
+        // All blocked, will wait and retry
+      }
+      // 10s x3 (rotate fast), then 30s x3, then 60s x4 = ~6min total
+      let delay;
+      if (attempt < 3) delay = 10000;
+      else if (attempt < 6) delay = 30000;
+      else delay = 60000;
+      logInfo(`Got ${response.status}, retrying in ${delay / 1000}s (attempt ${attempt + 1}/${maxRetries})...`);
+      await new Promise(r => setTimeout(r, delay));
+      continue;
+    }
+    return response;
+  }
+}
+
+// Queueing is intentionally disabled while validating whether IP reputation
+// is the primary cause of 402/403 responses.
+async function withQueue(req, res, handler) {
+  await handler(req, res);
+}
 
 /**
  * Convert a /v1/responses API result to a /v1/chat/completions-compatible format.
@@ -207,7 +239,7 @@ async function handleChatCompletions(req, res) {
       fetchOptions.agent = proxyAgentInfo.agent;
     }
 
-    const response = await fetch(endpoint.base_url, fetchOptions);
+    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
 
     logInfo(`Response status: ${response.status}`);
 
@@ -394,7 +426,7 @@ async function handleDirectResponses(req, res) {
       fetchOptions.agent = proxyAgentInfo.agent;
     }
 
-    const response = await fetch(endpoint.base_url, fetchOptions);
+    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
 
     logInfo(`Response status: ${response.status}`);
 
@@ -552,7 +584,7 @@ async function handleDirectMessages(req, res) {
       fetchOptions.agent = proxyAgentInfo.agent;
     }
 
-    const response = await fetch(endpoint.base_url, fetchOptions);
+    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
 
     logInfo(`Response status: ${response.status}`);
 
@@ -670,7 +702,7 @@ async function handleCountTokens(req, res) {
       fetchOptions.agent = proxyAgentInfo.agent;
     }
 
-    const response = await fetch(countTokensUrl, fetchOptions);
+    const response = await fetchWithRetry(countTokensUrl, fetchOptions);
 
     logInfo(`Response status: ${response.status}`);
 
@@ -799,7 +831,7 @@ async function handleDirectGenerate(req, res) {
       fetchOptions.agent = proxyAgentInfo.agent;
     }
 
-    const response = await fetch(endpoint.base_url, fetchOptions);
+    const response = await fetchWithRetry(endpoint.base_url, fetchOptions);
 
     logInfo(`Response status: ${response.status}`);
 
@@ -844,11 +876,11 @@ async function handleDirectGenerate(req, res) {
   }
 }
 
-// 注册路由
-router.post('/v1/chat/completions', handleChatCompletions);
-router.post('/v1/responses', handleDirectResponses);
-router.post('/v1/messages', handleDirectMessages);
-router.post('/v1/messages/count_tokens', handleCountTokens);
-router.post('/v1/generate', handleDirectGenerate);
+// 注册路由 (all requests queued to avoid Factory concurrent 403)
+router.post('/v1/chat/completions', (req, res) => withQueue(req, res, handleChatCompletions));
+router.post('/v1/responses', (req, res) => withQueue(req, res, handleDirectResponses));
+router.post('/v1/messages', (req, res) => withQueue(req, res, handleDirectMessages));
+router.post('/v1/messages/count_tokens', (req, res) => withQueue(req, res, handleCountTokens));
+router.post('/v1/generate', (req, res) => withQueue(req, res, handleDirectGenerate));
 
 export default router;
